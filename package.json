@@ -1,0 +1,20 @@
+{
+  "name": "score-and-drop",
+  "version": "1.0.0",
+  "description": "Score & Drop \u2014 a weekly log of learning cinematic bass music in FL Studio.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "set-password": "node scripts/set-password.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  }
+}

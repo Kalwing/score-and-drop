@@ -1,0 +1,25 @@
+[Unit]
+Description=Score & Drop
+After=network.target
+
+[Service]
+Type=simple
+User=scoreanddrop
+WorkingDirectory=/srv/score-and-drop
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+Environment=TRUST_PROXY=1
+Environment=DATA_DIR=/srv/score-and-drop/data
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+
+# Hardening: the app only needs to write its data folder.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/score-and-drop/data
+
+[Install]
+WantedBy=multi-user.target
