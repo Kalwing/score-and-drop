@@ -60,7 +60,14 @@ CREATE TABLE IF NOT EXISTS demos (
   duration REAL,
   peaks TEXT NOT NULL DEFAULT '[]',
   notes TEXT NOT NULL DEFAULT '',
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'demo' CHECK (kind IN ('demo','reference'))
+);
+CREATE TABLE IF NOT EXISTS practice (
+  id INTEGER PRIMARY KEY,
+  week_id TEXT NOT NULL REFERENCES weeks(id) ON DELETE CASCADE,
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS refs (
   id INTEGER PRIMARY KEY,
@@ -74,6 +81,7 @@ CREATE TABLE IF NOT EXISTS refs (
 );
 CREATE INDEX IF NOT EXISTS steps_week ON steps(week_id, position);
 CREATE INDEX IF NOT EXISTS demos_week ON demos(week_id, created_at);
+CREATE INDEX IF NOT EXISTS practice_week ON practice(week_id, started_at);
 `;
 
 export function openDb(file = path.join(DATA_DIR, 'score-and-drop.sqlite')) {
@@ -84,6 +92,10 @@ export function openDb(file = path.join(DATA_DIR, 'score-and-drop.sqlite')) {
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 3000');
   db.exec(SCHEMA);
+  // Databases made before reference uploads existed.
+  if (!db.prepare('PRAGMA table_info(demos)').all().some((c) => c.name === 'kind')) {
+    db.exec("ALTER TABLE demos ADD COLUMN kind TEXT NOT NULL DEFAULT 'demo' CHECK (kind IN ('demo','reference'))");
+  }
   if (!db.prepare('SELECT 1 FROM months LIMIT 1').get()) seedDb(db);
   return db;
 }
@@ -94,14 +106,14 @@ function seedDb(db) {
     for (const [k, v] of Object.entries(seed.settings)) set.run(k, v);
     const m = db.prepare('INSERT INTO months (n, numeral, title, goal) VALUES (?, ?, ?, ?)');
     for (const row of seed.months) m.run(...row);
-    const w = db.prepare('INSERT INTO weeks (id, month, position, title, brief) VALUES (?, ?, ?, ?, ?)');
-    for (const row of seed.weeks) w.run(...row);
-    const w1 = seed.week1;
-    db.prepare(`UPDATE weeks SET why = ?, listen_for = ?, watch_out = ?, bars = ?, searches = ?, status = 'progress',
-      bpm = ?, song_key = ? WHERE id = '1'`)
-      .run(w1.why, w1.listen_for, w1.watch_out, w1.bars, JSON.stringify(w1.searches), Number(seed.settings.tempo), seed.settings.song_key);
-    const s = db.prepare('INSERT INTO steps (week_id, position, text) VALUES (?, ?, ?)');
-    w1.steps.forEach((t, i) => s.run('1', i + 1, t));
+    const w = db.prepare(`INSERT INTO weeks (id, month, position, title, brief, why, listen_for, watch_out, bars, searches)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const s = db.prepare('INSERT INTO steps (week_id, position, text, kind) VALUES (?, ?, ?, ?)');
+    seed.weeks.forEach((wk, i) => {
+      w.run(wk.id, wk.month, i + 1, wk.title, wk.brief, wk.why || '', wk.listen_for || '', wk.watch_out || '', wk.bars ?? null, JSON.stringify(wk.where || []));
+      wk.steps.forEach((st, j) => s.run(wk.id, j + 1, st.text ?? st, st.kind || 'core'));
+    });
+    db.prepare("UPDATE weeks SET status = 'progress', bpm = ?, song_key = ? WHERE id = '1'").run(Number(seed.settings.tempo), seed.settings.song_key);
     const r = db.prepare('INSERT INTO refs (position, title, url, kind, weeks, cost, description) VALUES (?, ?, ?, ?, ?, ?, ?)');
     seed.references.forEach((row, i) => r.run(i + 1, ...row));
   })();

@@ -1,4 +1,7 @@
 // Server-rendered pages. Every value from the database goes through esc().
+// The site is private: every page except the login is shown to the logged-in owner, and the week page is where the log is kept.
+
+import { toc, chapter, month1Extras } from './guide.js';
 
 export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -7,6 +10,12 @@ const paragraphs = (text) => String(text || '').split(/\n\s*\n/).map((p) => p.tr
   .map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
 
 const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : '');
+// One "Where" line: "search: …" is a YouTube search; anything else is text, with [label](https://…) as a link.
+const whereItem = (line) => {
+  const m = /^search:\s*(.+)$/i.exec(line);
+  if (m) return `<em class="muted">search:</em> “${esc(m[1].replace(/^["“]|["”]$/g, ''))}”`;
+  return esc(line).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, text, href) => `<a href="${href}" rel="noopener" target="_blank">${text} <span class="ext">↗</span></a>`);
+};
 const weekLabel = (w) => (/^\d+$/.test(w.id) ? `W${w.id}` : `Buffer ${w.id}`);
 const weekHref = (w) => `/weeks/${encodeURIComponent(w.id)}`;
 const STATUS = {
@@ -16,16 +25,24 @@ const STATUS = {
 };
 const statusTag = (s) => `<span class="${STATUS[s][0]}">${STATUS[s][1]}</span>`;
 const SHORT_MONTH = { 1: 'Drums', 2: 'Orchestra', 3: 'Bass', 4: 'Draft', 5: 'Mix', 6: 'Finish' };
-const fmtNum = (n) => (n == null || n === '' ? '—' : String(n).replace(/\.0$/, ''));
+const fmtNum = (n) => (n == null || n === '' ? '—' : String(Math.round(n * 100) / 100));
+const fmtDuration = (hours) => {
+  const mins = Math.round(hours * 60);
+  return mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h${mins % 60 ? ` ${String(mins % 60).padStart(2, '0')}` : ''}`;
+};
+const fmtDay = (ms) => new Date(ms).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+const STEP_ICON = { done: '●', later: '↺', todo: '○' };
 
-export function layout({ title, settings, authed, active = '', body, editor = false }) {
-  const nav = [['/', 'Home', 'home'], ['/weeks', 'Journal', 'journal'], ['/demos', 'Demos', 'demos'], ['/references', 'References', 'references']]
+export function layout({ title, settings, authed, active = '', body, timer = null }) {
+  const nav = [['/', 'Home', 'home'], ['/weeks', 'Journal', 'journal'], ['/demos', 'Demos', 'demos'], ['/guide', 'Guide', 'guide'], ['/references', 'References', 'references']]
     .map(([href, label, key]) => `<a href="${href}"${active === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+  const timerLabel = timer ? weekLabel({ id: timer.week_id }) : '';
   return `<!doctype html>
 <html lang="en" data-theme="stage">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
 <title>${esc(title)}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -34,16 +51,23 @@ export function layout({ title, settings, authed, active = '', body, editor = fa
 <link rel="stylesheet" href="/static/app.css">
 <script src="/static/app.js" defer></script>
 </head>
-<body${editor ? ' data-editor' : ''}${authed ? ' data-authed' : ''}>
+<body${authed ? ' data-authed' : ''}>
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header">
-<nav class="wrap nav">
+<nav class="wrap nav" aria-label="Main">
 <a class="brand" href="/">${esc(settings.site_title)}</a>
-<div class="nav__links">${nav}${authed ? '<a href="/edit">Edit</a><button type="button" class="linklike" data-logout>Log out</button>' : ''}</div>
+${authed ? `<div class="timer" data-timer${timer ? ` data-started="${timer.started_at}" data-week="${esc(timer.week_id)}"` : ' hidden'}>
+<span class="timer__dot" aria-hidden="true"></span>
+<a class="timer__week data" data-timer-week href="${timer ? weekHref({ id: timer.week_id }) : '#'}">${esc(timerLabel)}</a>
+<span class="timer__clock data" data-timer-clock>0:00:00</span>
+<button type="button" class="btn btn--small" data-timer-stop>■ Stop</button>
+</div>
+<div class="nav__links">${nav}<button type="button" class="linklike" data-logout>Log out</button></div>` : ''}
 </nav>
 </header>
 <main id="main">
 ${body}
+<div class="toast" data-toast role="status" aria-live="polite"></div>
 </main>
 <footer class="site-footer"><div class="wrap footer">
 <span>${esc(settings.site_title).toUpperCase()}</span>
@@ -97,26 +121,34 @@ function monthHeader(m, meta) {
 </header>`;
 }
 
-/** A player for one or more versions of a demo. Versions switch in place and keep the playhead. */
-function player(demos, { heading = '' } = {}) {
-  if (!demos.length) return '';
-  const data = demos.map((d) => ({ id: d.id, title: d.title, version: d.version, src: `/media/${d.file}`, duration: d.duration, peaks: safePeaks(d.peaks), notes: d.notes }));
-  const last = data[data.length - 1];
+/** Start/stop button for the practice timer. app.js keeps its label in step with the running session. */
+const timerToggle = (w, extra = '') => `<button type="button" class="btn btn--primary${extra}" data-timer-toggle data-week="${esc(w.id)}" data-week-label="${esc(weekLabel(w))}">▶ Start a session</button>`;
+
+/**
+ * A player for the versions of a demo, with any reference tracks as extra tabs.
+ * Switching tabs keeps the playhead, so a demo and its reference can be compared at the same spot.
+ */
+function player(items, { heading = '' } = {}) {
+  if (!items.length) return '';
+  const data = items.map((d) => ({ id: d.id, kind: d.kind || 'demo', title: d.title, version: d.version, src: `/media/${d.file}`, duration: d.duration, peaks: safePeaks(d.peaks), notes: d.notes }));
+  const lastDemo = data.map((d) => d.kind).lastIndexOf('demo');
+  const start = lastDemo >= 0 ? lastDemo : 0;
+  const first = data[start];
   const tabs = data.length > 1
     ? `<div class="versions__tabs" role="tablist" aria-label="Versions">${data.map((d, i) =>
-      `<button type="button" role="tab" class="versions__tab" aria-selected="${i === data.length - 1}" data-version="${i}">${esc(d.version.toUpperCase())}<span>${esc(d.title)}</span></button>`).join('')}</div>`
+      `<button type="button" role="tab" class="versions__tab${d.kind === 'reference' ? ' versions__tab--ref' : ''}" aria-selected="${i === start}" data-version="${i}">${d.kind === 'reference' ? 'REF' : esc(d.version.toUpperCase())}<span>${esc(d.title)}</span></button>`).join('')}</div>`
     : '';
   return `<section class="player-block">
 ${heading}
-<div class="player" data-player>
+<div class="player" data-player data-current="${start}">
 ${tabs}
 <div class="player__body">
-<button type="button" class="play" data-play aria-label="Play ${esc(last.title)}">▶</button>
-<div class="player__top"><p class="player__title" data-title>${esc(last.title)}</p><span class="data muted" data-time>0:00 / —</span></div>
+<button type="button" class="play" data-play aria-label="Play ${esc(first.title)}">▶</button>
+<div class="player__top"><p class="player__title" data-title>${esc(first.title)}</p><span class="data muted" data-time>0:00 / —</span></div>
 <div class="wave" data-wave role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
 </div>
-<p class="player__notes muted small" data-notes>${esc(last.notes)}</p>
-<audio preload="metadata" src="${esc(last.src)}"></audio>
+<p class="player__notes muted small" data-notes>${esc(first.notes)}</p>
+<audio preload="metadata" src="${esc(first.src)}"></audio>
 <script type="application/json" data-versions>${JSON.stringify(data).replace(/</g, '\\u003c')}</script>
 </div>
 </section>`;
@@ -129,13 +161,14 @@ function safePeaks(json) {
   } catch { return []; }
 }
 
-// ---- Public pages ----------------------------------------------------------------------
+// ---- Pages ----------------------------------------------------------------------------
 
-export function homePage({ settings, months, weeks, current, steps, demos, refs, hours, authed }) {
+export function homePage({ settings, months, weeks, current, steps, demos, refs, hours, timer }) {
   const month = months.find((m) => m.n === current.month);
   const idx = weeks.filter((w) => /^\d+$/.test(w.id)).findIndex((w) => w.id === current.id);
   const latest = demos[demos.length - 1];
-  const stepList = steps.map((s) => `<li class="step step--${s.state}"><span aria-hidden="true">${s.state === 'done' ? '●' : s.state === 'later' ? '↺' : '○'}</span><span>${esc(s.text)}</span></li>`).join('');
+  const done = steps.filter((s) => s.state === 'done').length;
+  const stepList = steps.map((s) => `<li class="step step--${s.state}"><span aria-hidden="true">${STEP_ICON[s.state]}</span><span>${esc(s.text)}</span></li>`).join('');
   const body = `
 <section class="hero wrap">
 <div class="hero__text">
@@ -143,19 +176,19 @@ export function homePage({ settings, months, weeks, current, steps, demos, refs,
 <h1 class="display-xl">${esc(settings.site_title)}</h1>
 <p class="muted measure lead">${esc(settings.tagline)}</p>
 <div class="row">
-<a class="btn btn--primary" href="${weekHref(current)}">Read ${esc(weekLabel(current).replace('W', 'week '))}</a>
-<a class="btn" href="#plan">Consult the 24-week plan</a>
+<a class="btn btn--primary" href="${weekHref(current)}">Open ${esc(weekLabel(current).replace('W', 'week '))}</a>
+<a class="btn" href="/guide">How the plan works</a>
 </div>
 </div>
 <dl class="datastrip">
 <div><dt>Week</dt><dd>${idx >= 0 ? idx + 1 : esc(current.id)} <small>/ 24</small></dd></div>
 <div><dt>Tempo</dt><dd>${esc(settings.tempo)} <small>BPM</small></dd></div>
 <div><dt>Key</dt><dd>${esc(settings.song_key)}</dd></div>
-<div><dt>Logged</dt><dd>${fmtNum(Math.round(hours * 10) / 10)} <small>h</small></dd></div>
+<div><dt>Logged</dt><dd>${fmtNum(hours)} <small>h</small></dd></div>
 </dl>
 </section>
 
-<section id="plan" class="wrap section">
+<section id="plan" class="wrap section section--tight">
 <div class="section__head"><h2 class="title">The plan</h2><span class="data muted">4–6 H A WEEK · 2 BUFFER WEEKS</span></div>
 ${timeline(weeks, months, current.id)}
 </section>
@@ -164,42 +197,73 @@ ${timeline(weeks, months, current.id)}
 
 <section class="wrap split section">
 <article class="card">
-<div class="card__head"><span class="data muted">${esc(weekLabel(current))} · MONTH ${month.n}</span>${statusTag(current.status)}</div>
-<h3 class="title">${esc(current.title)}</h3>
+<div class="card__head"><span class="data muted">${esc(weekLabel(current))} · ${done} / ${steps.length} DONE</span>${statusTag(current.status)}</div>
+<h3 class="title"><a class="quiet" href="${weekHref(current)}">${esc(current.title)}</a></h3>
 <p class="muted small">${esc(current.brief)}</p>
 ${stepList ? `<ul class="steps">${stepList}</ul>` : ''}
-<a class="more" href="${weekHref(current)}">Read the full week →</a>
+<div class="row">${timerToggle(current)}<a class="btn" href="${weekHref(current)}">Open the week</a></div>
 </article>
 <div>
 <h3 class="label muted">Latest demo</h3>
-${latest ? player([latest]) : '<p class="muted small empty">No demo has been rendered yet. The first export will appear here.</p>'}
-<p class="muted small"><a href="/demos">All demos →</a></p>
+${latest ? player([latest]) : `<div class="empty"><p class="muted small">No demo yet. Export your first MP3 and drop it on <a href="${weekHref(current)}#demos">${esc(weekLabel(current))}'s page</a>.</p></div>`}
+<p class="muted small more-line"><a href="/demos">All demos →</a></p>
 </div>
 </section>
 
 <section class="rule"><div class="wrap section">
 <div class="section__head"><h2 class="title">References</h2><a class="more" href="/references">All references →</a></div>
-${refList(refs.slice(0, 4))}
+${refList(refs.filter((r) => r.kind !== 'Gear').slice(0, 4))}
 </div></section>`;
-  return layout({ title: settings.site_title, settings, authed, active: 'home', body });
+  return layout({ title: settings.site_title, settings, authed: true, active: 'home', body, timer });
 }
 
-export function journalPage({ settings, months, weeks, current, authed }) {
+export function journalPage({ settings, months, weeks, current, timer }) {
   const body = months.map((m) => {
     const ws = weeks.filter((w) => w.month === m.n);
+    const extras = m.n === 1
+      ? `<details class="wrap extras"><summary>Stretch goals, and the sub that follows the kick</summary><div class="extras__body">${month1Extras}</div></details>`
+      : '';
     return `<div class="rule">${monthHeader(m, `MONTH ${m.n} · ${esc(weekLabel(ws[0]))}–${esc(weekLabel(ws[ws.length - 1]))}`)}
+${extras}
 <ol class="wrap journal">${ws.map((w) => `<li><a class="journal__row" href="${weekHref(w)}">
 <span class="data muted">${esc(weekLabel(w))}</span><span class="journal__title">${esc(w.title)}</span>${statusTag(w.id === current.id && w.status === 'planned' ? 'progress' : w.status)}</a></li>`).join('')}</ol></div>`;
   }).join('');
-  return layout({ title: `Journal — ${settings.site_title}`, settings, authed, active: 'journal', body: `<section class="wrap section"><h1 class="display-l">Journal</h1>${timeline(weeks, months, current.id)}</section>${body}` });
+  return layout({ title: `Journal — ${settings.site_title}`, settings, authed: true, active: 'journal', timer,
+    body: `<section class="wrap section section--tight"><h1 class="display-l">Journal</h1>${timeline(weeks, months, current.id)}</section>${body}` });
 }
 
-export function weekPage({ settings, month, week, prev, next, steps, demos, monthWeeks, authed }) {
+export function weekPage({ settings, month, week, prev, next, steps, demos, sessions, monthWeeks, timer }) {
   const doneCount = steps.filter((s) => s.state === 'done').length;
   const later = steps.filter((s) => s.state === 'later');
+  const ownDemos = demos.filter((d) => d.kind !== 'reference');
+  const refs = demos.filter((d) => d.kind === 'reference');
   let searches = [];
   try { searches = JSON.parse(week.searches); } catch { /* ignore */ }
-  const ref = safeUrl(week.reference_url);
+  const id = esc(week.id);
+
+  const stepItem = (s) => `<li class="step step--${s.state}" data-step="${s.id}" data-state="${s.state}">
+<button type="button" class="step__main" data-step-done aria-pressed="${s.state === 'done'}">
+<span class="step__icon" data-step-icon aria-hidden="true">${STEP_ICON[s.state]}</span>
+<span><span data-step-text>${esc(s.text)}</span>${s.kind === 'bonus' ? ' <small class="label muted">Bonus</small>' : ''}</span>
+</button>
+<button type="button" class="step__later" data-step-later aria-pressed="${s.state === 'later'}" aria-label="Move to the Later list: ${esc(s.text)}">↺ Later</button>
+</li>`;
+
+  const versionRow = (d) => `<li class="demo-row" data-demo="${d.id}">
+<span class="tag tag--kind">${d.kind === 'reference' ? 'Ref' : 'Demo'}</span>
+${d.kind === 'reference' ? '' : `<input name="version" value="${esc(d.version)}" aria-label="Version" class="short">`}
+<input name="title" value="${esc(d.title)}" aria-label="Title">
+<input name="notes" value="${esc(d.notes)}" aria-label="Notes on ${esc(d.title)}" placeholder="Notes on this version">
+<button type="button" class="btn btn--small" data-delete-demo aria-label="Delete ${esc(d.title)}">Delete</button>
+</li>`;
+
+  const dropzone = (kind, heading, hint) => `<div class="dropzone" data-dropzone data-kind="${kind}" data-week="${id}">
+<input type="file" accept="audio/*,.mp3,.wav,.flac,.ogg,.m4a,.aac" id="drop-${kind}" class="dropzone__input">
+<label for="drop-${kind}" class="dropzone__label"><b>${heading}</b><span class="muted small">${hint}</span></label>
+<div class="progress" data-progress hidden><span></span></div>
+<p class="data muted dropzone__status" data-drop-status aria-live="polite"></p>
+</div>`;
+
   const body = `
 <header class="month wrap">
 <div class="month__numeral" aria-hidden="true">${esc(month.numeral)}</div>
@@ -208,23 +272,45 @@ export function weekPage({ settings, month, week, prev, next, steps, demos, mont
 <h1 class="display-l">${esc(week.title)}</h1>
 <p class="muted measure">${esc(week.brief)}</p>
 </div>
-<div class="month__aside">${statusTag(week.status)}${authed ? `<a class="btn" href="/edit/weeks/${encodeURIComponent(week.id)}">Edit this week</a>` : ''}</div>
+<div class="month__aside">
+<label class="status-field"><span class="label muted">Status</span>
+<select data-save="status" data-week="${id}">${['planned', 'progress', 'done'].map((s) => `<option value="${s}"${week.status === s ? ' selected' : ''}>${STATUS[s][1]}</option>`).join('')}</select></label>
+<span class="data muted" data-save-status="status" aria-live="polite"></span>
+${timerToggle(week, ' practice__toggle practice__toggle--top')}
+</div>
 </header>
 
 <div class="wrap week">
 <div class="week__main">
 ${week.why ? `<section><h2 class="label muted">Why it matters</h2><div class="prose">${paragraphs(week.why)}</div></section>` : ''}
 ${steps.length ? `<section class="card">
-<div class="card__head"><h2 class="label muted">Steps</h2><span class="data muted">${doneCount} / ${steps.length} DONE</span></div>
-<ul class="steps steps--full">${steps.map((s) => `<li class="step step--${s.state}"><span aria-hidden="true">${s.state === 'done' ? '●' : s.state === 'later' ? '↺' : '○'}</span><span>${esc(s.text)}${s.kind === 'bonus' ? ' <small class="label muted">Bonus</small>' : ''}<span class="sr-only"> (${s.state === 'done' ? 'done' : s.state === 'later' ? 'moved to the Later list' : 'not done'})</span></span></li>`).join('')}</ul>
+<div class="card__head"><h2 class="label muted">Steps</h2><span class="data muted" data-steps-count>${doneCount} / ${steps.length} DONE</span></div>
+<p class="muted small steps__hint">Tap a step when it's done. Out of time? Send it to the <a href="/guide#later-list">Later list</a>. Core steps first, bonus if time is left.</p>
+<ul class="steps steps--full steps--edit">${steps.map(stepItem).join('')}</ul>
 </section>` : ''}
 ${week.listen_for || week.watch_out ? `<section class="pair">
 ${week.listen_for ? `<div class="pair__item pair__item--sub"><h2 class="label">Listen for</h2><p>${esc(week.listen_for)}</p></div>` : ''}
 ${week.watch_out ? `<div class="pair__item pair__item--drop"><h2 class="label">Watch out</h2><p>${esc(week.watch_out)}</p></div>` : ''}
 </section>` : ''}
-${player(demos, { heading: `<h2 class="title">${demos.length > 1 ? 'The versions' : 'The demo'}</h2>` })}
-${ref ? `<p class="muted small">Set it beside the original: <a href="${esc(ref)}" rel="noopener" target="_blank">${esc(week.reference_title || 'the reference track')} ↗</a></p>` : ''}
-<section><h2 class="title">Notes</h2>${week.notes ? `<div class="prose">${paragraphs(week.notes)}</div>` : '<p class="muted">The account of this week has yet to be written.</p>'}</section>
+
+<section id="demos" class="audio">
+<h2 class="title">Demos</h2>
+${demos.length ? player(demos) : '<p class="muted small">Nothing here yet. Export an MP3 of this week\'s project and drop it below.</p>'}
+${refs.length && ownDemos.length ? '<p class="muted small">Switch between your version and REF: the playhead stays put, so you can compare the same bar.</p>' : ''}
+<div class="dropzones">
+${dropzone('demo', `Add demo ${ownDemos.length ? `v${ownDemos.length + 1}` : 'v1'}`, 'Drop an MP3 or WAV here, or click to choose. Up to 200 MB.')}
+${dropzone('reference', refs.length ? 'Add another reference' : 'Add the reference track', 'The track you compared against. It stays private, like the rest of the site.')}
+</div>
+${demos.length ? `<details class="manage"><summary>Rename or delete files (${demos.length})</summary>
+<ul class="demo-list">${demos.map(versionRow).join('')}</ul></details>` : ''}
+</section>
+
+<section class="notes">
+<div class="notes__head"><h2 class="title"><label for="notes-${id}">Notes</label></h2><span class="data muted" data-save-status="notes" aria-live="polite"></span></div>
+<p class="muted small">One line on what you learned, one on what still sounds wrong. Saved as you type.</p>
+<textarea id="notes-${id}" data-save="notes" data-week="${id}" rows="6" placeholder="Learned: …&#10;Still wrong: …">${esc(week.notes)}</textarea>
+</section>
+
 <p class="next muted small">${next ? `<b>Next:</b> <a href="${weekHref(next)}">${esc(weekLabel(next))}, ${esc(next.title.toLowerCase())} →</a>` : 'This is the last week of the plan.'}</p>
 </div>
 
@@ -233,25 +319,37 @@ ${ref ? `<p class="muted small">Set it beside the original: <a href="${esc(ref)}
 <div><dt>Tempo</dt><dd>${fmtNum(week.bpm)}</dd></div>
 <div><dt>Key</dt><dd>${esc(week.song_key || '—')}</dd></div>
 <div><dt>Bars</dt><dd>${fmtNum(week.bars)}</dd></div>
-<div><dt>Logged</dt><dd>${fmtNum(week.hours)} <small>h</small></dd></div>
+<div><dt>Logged</dt><dd><span data-hours-display="${id}">${fmtNum(week.hours)}</span> <small>h</small></dd></div>
 </dl>
-${searches.length ? `<section><h2 class="label muted">Where</h2><ul class="plainlist">${searches.map((q) => `<li><em class="muted">search:</em> “${esc(q)}”</li>`).join('')}</ul></section>` : ''}
-<section><h2 class="label muted">Later list</h2>${later.length ? `<ul class="plainlist">${later.map((s) => `<li>↺ ${esc(s.text)}</li>`).join('')}</ul>` : '<p class="muted small">Empty, and deservedly so.</p>'}</section>
+<section class="practice">
+<h2 class="label muted">Practice</h2>
+${timerToggle(week, ' practice__toggle')}
+<ul class="plainlist practice__sessions" data-sessions="${id}">${sessions.slice(0, 6).map((p) => `<li><span>${esc(fmtDay(p.started_at))}</span><span class="data">${fmtDuration((p.ended_at - p.started_at) / 3600000)}</span></li>`).join('')}</ul>
+<details class="adjust"><summary class="small">Forgot the timer? Adjust the hours</summary>
+<label class="field"><span class="label">Hours logged this week</span><input type="number" min="0" max="500" step="0.25" inputmode="decimal" data-save="hours" data-week="${id}" value="${week.hours ?? ''}"></label>
+<span class="data muted" data-save-status="hours" aria-live="polite"></span>
+</details>
+</section>
+${searches.length ? `<section><h2 class="label muted">Where</h2><ul class="plainlist">${searches.map((line) => `<li>${whereItem(line)}</li>`).join('')}</ul></section>` : ''}
+<section><h2 class="label muted"><a class="quiet" href="/guide#later-list">Later list</a></h2>
+<ul class="plainlist" data-later-list>${later.map((s) => `<li>↺ ${esc(s.text)}</li>`).join('')}</ul>
+<p class="muted small" data-later-empty${later.length ? ' hidden' : ''}>Empty, and deservedly so.</p></section>
 <section><h2 class="label muted">Month ${month.n}</h2><div class="timeline__weeks">${monthWeeks.map((w) =>
     `<a class="cell ${w.id === week.id ? 'is-current' : w.status === 'done' ? 'is-done' : w.status === 'progress' ? 'is-progress' : ''} ${/^\d+$/.test(w.id) ? '' : 'is-buffer'}" href="${weekHref(w)}" aria-label="${esc(weekLabel(w))}${w.id === week.id ? ', this page' : ''}">${esc(w.id)}</a>`).join('')}</div></section>
 </aside>
 </div>
-<nav class="wrap pager data">${prev ? `<a href="${weekHref(prev)}">← ${esc(weekLabel(prev))}</a>` : '<span></span>'}${next ? `<a href="${weekHref(next)}">${esc(weekLabel(next))} →</a>` : ''}</nav>`;
-  return layout({ title: `${weekLabel(week)} · ${week.title} — ${settings.site_title}`, settings, authed, active: 'journal', body });
+<nav class="wrap pager data" aria-label="Weeks">${prev ? `<a href="${weekHref(prev)}">← ${esc(weekLabel(prev))}</a>` : '<span></span>'}${next ? `<a href="${weekHref(next)}">${esc(weekLabel(next))} →</a>` : ''}</nav>`;
+  return layout({ title: `${weekLabel(week)} · ${week.title} — ${settings.site_title}`, settings, authed: true, active: 'journal', body, timer });
 }
 
-export function demosPage({ settings, groups, authed }) {
+export function demosPage({ settings, groups, timer }) {
   const body = groups.length
     ? groups.map(({ week, demos }) => `<section class="wrap section demos-group">
 <div class="section__head"><h2 class="title"><a class="quiet" href="${weekHref(week)}">${esc(weekLabel(week))} · ${esc(week.title)}</a></h2><span class="data muted">${demos.length} VERSION${demos.length > 1 ? 'S' : ''}</span></div>
 ${player(demos)}</section>`).join('')
-    : '<p class="wrap muted">No demo has been rendered yet. Patience; week 1 is under way.</p>';
-  return layout({ title: `Demos — ${settings.site_title}`, settings, authed, active: 'demos', body: `<section class="wrap section"><h1 class="display-l">Demos</h1><p class="muted measure">Every export, in order, the unflattering ones included.</p></section>${body}` });
+    : '<p class="wrap muted">No demo yet. Each week\'s page has a spot to drop your export.</p>';
+  return layout({ title: `Demos — ${settings.site_title}`, settings, authed: true, active: 'demos', timer,
+    body: `<section class="wrap section section--tight"><h1 class="display-l">Demos</h1><p class="muted measure">Every export, in order, the unflattering ones included. Reference tracks stay on their week's page.</p></section>${body}` });
 }
 
 function refList(refs) {
@@ -259,131 +357,46 @@ function refList(refs) {
     const url = safeUrl(r.url);
     const title = url ? `<a class="ref__title" href="${esc(url)}" rel="noopener" target="_blank">${esc(r.title)} <span class="ext">↗</span></a>` : `<span class="ref__title">${esc(r.title)}</span>`;
     return `<li class="ref"><div>${title}<p class="muted small">${esc(r.description)}</p></div>
-<div class="ref__side"><span class="tag tag--kind">${esc(r.kind)}</span><span class="data muted">${esc([r.weeks, r.cost].filter(Boolean).join(' · '))}</span></div></li>`;
+<div class="ref__side">${r.kind === 'Gear' ? '' : `<span class="tag tag--kind">${esc(r.kind)}</span>`}<span class="data muted">${esc([r.weeks, r.cost].filter(Boolean).join(' · '))}</span></div></li>`;
   }).join('')}</ul>`;
 }
 
-export function referencesPage({ settings, refs, authed }) {
-  const body = `<section class="wrap section"><h1 class="display-l">References</h1>
-<p class="muted measure">The manuals, tutors and instruments consulted along the way.</p>
-${authed ? '<p><a class="btn" href="/edit/references">Edit references</a></p>' : ''}
-${refList(refs)}</section>`;
-  return layout({ title: `References — ${settings.site_title}`, settings, authed, active: 'references', body });
+export function referencesPage({ settings, refs, timer }) {
+  const gear = refs.filter((r) => r.kind === 'Gear');
+  const rest = refs.filter((r) => r.kind !== 'Gear');
+  const body = `<section class="wrap section section--tight"><h1 class="display-l">References</h1>
+<p class="muted measure">The manuals, tutors and instruments consulted along the way.</p></section>
+<section class="wrap section section--tight"><h2 class="title">Learning</h2>${refList(rest)}</section>
+${gear.length ? `<section id="gear" class="wrap section section--tight"><h2 class="title">Gear at a glance</h2>
+<p class="muted measure small">Your Arturia banks play in Analog Lab, including the free Analog Lab Play. Zardonic Signature, The Witcher Tribute and Circuit Slayer fit this style best.</p>
+${refList(gear)}</section>` : ''}`;
+  return layout({ title: `References — ${settings.site_title}`, settings, authed: true, active: 'references', body, timer });
 }
 
-export function loginPage({ settings, next = '/edit' }) {
+export function guidePage({ settings, timer, months, gear }) {
+  const num = (i) => String(i + 1).padStart(2, '0');
+  const sections = toc.map(([key, title, kicker], i) => `<section id="${key}" class="guide__chapter" aria-labelledby="${key}-h">
+<header class="chapter__head"><span class="chapter__num data">${num(i)}</span><h2 class="title" id="${key}-h">${esc(title)}</h2><span class="chapter__kicker data muted">${esc(kicker)}</span></header>
+<div class="chapter__body">${chapter(key, { months, gear })}</div></section>`).join('');
+  const body = `<section class="wrap section section--tight"><h1 class="display-l">Guide</h1>
+<p class="muted measure">How the 24 weeks work: the routine, the rules, and the words you'll meet. Each week's own steps are on its page in the <a href="/weeks">journal</a>.</p></section>
+<div class="wrap guide">
+<nav class="guide__toc" aria-label="Guide chapters"><ol>${toc.map(([key, title], i) => `<li><a href="#${key}" data-toc="${key}"><span class="data">${num(i)}</span>${esc(title)}</a></li>`).join('')}</ol></nav>
+<div class="guide__body">${sections}</div>
+</div>`;
+  return layout({ title: `Guide — ${settings.site_title}`, settings, authed: true, active: 'guide', body, timer });
+}
+
+export function loginPage({ settings, next = '/' }) {
   const body = `<section class="wrap narrow section">
+<p class="data muted">PRIVATE JOURNAL</p>
 <h1 class="title">Log in</h1>
-<p class="muted small">This site has a single account, created on the server.</p>
+<p class="muted small">This journal is private. Log in to read it and keep it up to date.</p>
 <form class="login-form" data-login-form data-next="${esc(next)}">${loginFields('page')}</form>
 </section>`;
   return layout({ title: `Log in — ${settings.site_title}`, settings, authed: false, body });
 }
 
-export function notFoundPage({ settings, authed }) {
-  return layout({ title: `Not found — ${settings.site_title}`, settings, authed, body: '<section class="wrap section"><h1 class="display-l">Silence</h1><p class="muted">Nothing plays at this address. <a href="/">Return to the beginning →</a></p></section>' });
-}
-
-// ---- Editor --------------------------------------------------------------------------
-
-const input = (name, value, { label, type = 'text', attrs = '' } = {}) =>
-  `<label class="field"><span class="label">${label}</span><input name="${name}" type="${type}" value="${esc(value ?? '')}" ${attrs}></label>`;
-const textarea = (name, value, { label, rows = 3 } = {}) =>
-  `<label class="field"><span class="label">${label}</span><textarea name="${name}" rows="${rows}">${esc(value ?? '')}</textarea></label>`;
-
-function editorFrame({ settings, title, body, active }) {
-  return layout({ title: `${title} — editor`, settings, authed: true, editor: true, active, body: `<div class="wrap section editor">
-<nav class="editor__nav data"><a href="/edit">ALL WEEKS</a><a href="/edit/references">REFERENCES</a><a href="/edit/settings">SITE AND MONTHS</a></nav>
-${body}</div>` });
-}
-
-export function editIndexPage({ settings, months, weeks }) {
-  const body = `<h1 class="display-l">Editor</h1>
-${months.map((m) => `<h2 class="label muted">${esc(m.numeral)} · ${esc(m.title)}</h2>
-<ul class="journal">${weeks.filter((w) => w.month === m.n).map((w) => `<li><a class="journal__row" href="/edit/weeks/${encodeURIComponent(w.id)}"><span class="data muted">${esc(weekLabel(w))}</span><span class="journal__title">${esc(w.title)}</span>${statusTag(w.status)}</a></li>`).join('')}</ul>`).join('')}`;
-  return editorFrame({ settings, title: 'Editor', body });
-}
-
-export function editWeekPage({ settings, week, steps, demos }) {
-  let searches = [];
-  try { searches = JSON.parse(week.searches); } catch { /* ignore */ }
-  const stepRow = (s) => `<li class="step-row" data-step>
-<input name="text" value="${esc(s.text)}" aria-label="Step text">
-<select name="kind" aria-label="Core or bonus"><option value="core"${s.kind === 'core' ? ' selected' : ''}>Core</option><option value="bonus"${s.kind === 'bonus' ? ' selected' : ''}>Bonus</option></select>
-<select name="state" aria-label="State"><option value="todo"${s.state === 'todo' ? ' selected' : ''}>○ To do</option><option value="done"${s.state === 'done' ? ' selected' : ''}>● Done</option><option value="later"${s.state === 'later' ? ' selected' : ''}>↺ Later</option></select>
-<button type="button" class="btn btn--small" data-move="-1" aria-label="Move up">↑</button><button type="button" class="btn btn--small" data-move="1" aria-label="Move down">↓</button><button type="button" class="btn btn--small" data-remove aria-label="Remove step">×</button>
-</li>`;
-  const demoRow = (d) => `<li class="demo-row" data-demo="${d.id}">
-<input name="version" value="${esc(d.version)}" aria-label="Version" class="short">
-<input name="title" value="${esc(d.title)}" aria-label="Title">
-<input name="notes" value="${esc(d.notes)}" aria-label="Notes on this version">
-<span class="data muted">${d.duration ? `${Math.floor(d.duration / 60)}:${String(Math.round(d.duration % 60)).padStart(2, '0')}` : ''}</span>
-<button type="button" class="btn btn--small" data-delete-demo aria-label="Delete ${esc(d.title)}">Delete</button>
-</li>`;
-  const body = `<form class="edit-form" data-edit-form data-endpoint="/api/weeks/${encodeURIComponent(week.id)}" data-draft-key="week-${esc(week.id)}">
-<div class="edit-form__head">
-<h1 class="title">${esc(weekLabel(week))} · <a class="quiet" href="/weeks/${encodeURIComponent(week.id)}">view ↗</a></h1>
-<div class="row"><span class="data muted" data-save-status aria-live="polite"></span><button class="btn btn--primary" type="submit">Save</button></div>
-</div>
-${input('title', week.title, { label: 'Title', attrs: 'required maxlength="200"' })}
-${textarea('brief', week.brief, { label: 'Brief', rows: 2 })}
-<div class="grid-4">
-<label class="field"><span class="label">Status</span><select name="status">${['planned', 'progress', 'done'].map((s) => `<option value="${s}"${week.status === s ? ' selected' : ''}>${STATUS[s][1]}</option>`).join('')}</select></label>
-${input('hours', week.hours, { label: 'Hours logged', type: 'number', attrs: 'min="0" step="0.25"' })}
-${input('bpm', week.bpm, { label: 'Tempo (BPM)', type: 'number', attrs: 'min="20" max="400"' })}
-${input('song_key', week.song_key, { label: 'Key' })}
-${input('bars', week.bars, { label: 'Bars', type: 'number', attrs: 'min="0"' })}
-</div>
-${textarea('why', week.why, { label: 'Why it matters' })}
-<div class="grid-2">${textarea('listen_for', week.listen_for, { label: 'Listen for', rows: 2 })}${textarea('watch_out', week.watch_out, { label: 'Watch out', rows: 2 })}</div>
-<fieldset class="field"><legend class="label">Steps</legend>
-<ol class="step-list" data-steps>${steps.map(stepRow).join('')}</ol>
-<template data-step-template>${stepRow({ text: '', kind: 'core', state: 'todo' })}</template>
-<button type="button" class="btn btn--small" data-add-step>Add a step</button>
-</fieldset>
-${textarea('notes', week.notes, { label: 'Notes (blank line = new paragraph)', rows: 6 })}
-${textarea('searches', searches.join('\n'), { label: 'YouTube searches, one per line', rows: 2 })}
-<div class="grid-2">${input('reference_title', week.reference_title, { label: 'Reference track title' })}${input('reference_url', week.reference_url, { label: 'Reference track link (https://…)', type: 'url' })}</div>
-</form>
-
-<section class="section">
-<h2 class="title">Demos</h2>
-<ul class="demo-list" data-demos data-week="${esc(week.id)}">${demos.map(demoRow).join('')}</ul>
-<div class="upload" data-upload data-week="${esc(week.id)}">
-<div class="grid-2">${input('upload_title', `${weekLabel(week)} — ${week.title}`, { label: 'Title of the new demo' })}${input('upload_version', `v${demos.length + 1}`, { label: 'Version' })}</div>
-<label class="field"><span class="label">Audio file (MP3, WAV, FLAC, OGG, M4A · up to 200 MB)</span><input type="file" accept="audio/*" data-upload-file></label>
-<p class="data muted" data-upload-status aria-live="polite"></p>
-</div>
-</section>`;
-  return editorFrame({ settings, title: weekLabel(week), body, active: 'journal' });
-}
-
-export function editReferencesPage({ settings, refs }) {
-  const row = (r) => `<li class="ref-row" data-ref>
-${input('title', r.title, { label: 'Title' })}${input('url', r.url, { label: 'Link', type: 'url' })}
-${input('kind', r.kind, { label: 'Kind' })}${input('weeks', r.weeks, { label: 'Weeks' })}${input('cost', r.cost, { label: 'Cost' })}
-${input('description', r.description, { label: 'One line on what it is for' })}
-<div class="row"><button type="button" class="btn btn--small" data-move="-1" aria-label="Move up">↑</button><button type="button" class="btn btn--small" data-move="1" aria-label="Move down">↓</button><button type="button" class="btn btn--small" data-remove>Remove</button></div>
-</li>`;
-  const body = `<form class="edit-form" data-edit-form data-endpoint="/api/references" data-draft-key="references">
-<div class="edit-form__head"><h1 class="title">References</h1>
-<div class="row"><span class="data muted" data-save-status aria-live="polite"></span><button class="btn btn--primary" type="submit">Save</button></div></div>
-<ol class="ref-list" data-refs>${refs.map(row).join('')}</ol>
-<template data-ref-template>${row({ title: '', url: '', kind: 'Tutorial', weeks: '', cost: 'Free', description: '' })}</template>
-<button type="button" class="btn btn--small" data-add-ref>Add a reference</button>
-</form>`;
-  return editorFrame({ settings, title: 'References', body, active: 'references' });
-}
-
-export function editSettingsPage({ settings, months }) {
-  const body = `<form class="edit-form" data-edit-form data-endpoint="/api/settings" data-draft-key="settings">
-<div class="edit-form__head"><h1 class="title">Site and months</h1>
-<div class="row"><span class="data muted" data-save-status aria-live="polite"></span><button class="btn btn--primary" type="submit">Save</button></div></div>
-${input('site_title', settings.site_title, { label: 'Site name', attrs: 'required' })}
-${textarea('tagline', settings.tagline, { label: 'Introduction', rows: 4 })}
-<div class="grid-2">${input('tempo', settings.tempo, { label: 'Project tempo (BPM)' })}${input('song_key', settings.song_key, { label: 'Project key' })}</div>
-<ol class="month-list" data-months>${months.map((m) => `<li data-month="${m.n}"><h2 class="label muted">Month ${esc(m.numeral)}</h2>
-${input('title', m.title, { label: 'Title' })}${textarea('goal', m.goal, { label: 'Objective', rows: 2 })}</li>`).join('')}</ol>
-</form>`;
-  return editorFrame({ settings, title: 'Site and months', body });
+export function notFoundPage({ settings, authed, timer }) {
+  return layout({ title: `Not found — ${settings.site_title}`, settings, authed, timer, body: '<section class="wrap section"><h1 class="display-l">Silence</h1><p class="muted">Nothing plays at this address. <a href="/">Return to the beginning →</a></p></section>' });
 }

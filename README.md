@@ -1,11 +1,12 @@
 # Score & Drop
 
-A weekly log of learning cinematic bass music in FL Studio: journal pages for each of the 24 weeks, demos with every version, and the references used along the way. Built on the Score & Drop design system.
+A private weekly log of learning cinematic bass music in FL Studio: a page for each of the 24 weeks where you tick off steps, time your practice, write notes and upload demos and reference tracks, plus the guide and the references used along the way. Built on the Score & Drop design system.
 
 - **Node 20+**, one dependency (`better-sqlite3`), no framework.
 - **SQLite** database and uploaded audio live in `data/` (set `DATA_DIR` to move it).
-- **Caddy** in front for HTTPS, compression, and serving audio and static files.
+- **Caddy** in front for HTTPS, compression and static files.
 - **One account**, created from the server's terminal. There is no sign-up page.
+- **Private**: every page, API call and audio file needs that account. Visitors only see the login page, and search engines are told not to index it.
 
 ## Run it locally
 
@@ -13,10 +14,18 @@ A weekly log of learning cinematic bass music in FL Studio: journal pages for ea
 npm install
 npm run set-password      # create the account
 npm run dev               # http://127.0.0.1:3000, restarts on code changes
-npm test                  # auth rules, cookies, lockout, uploads
+npm test                  # privacy, auth rules, cookies, lockout, uploads, timer
 ```
 
-The public pages are open to everyone. Log in at `/login` (or open any `/edit` page) to edit weeks, upload demos, and change the references, the introduction and the month titles.
+Log in at `/login` (any page sends you there). Then each week's page is where you keep the log; there is no separate editor:
+
+- **Steps:** tap a step to mark it done, or press **↺ Later** to send it to that week's Later list.
+- **Status:** planned, in progress or done, in the top corner.
+- **Practice timer:** **▶ Start a session** on a week (or on the home page's current week). It shows in the header on every page and keeps running through reloads and closed tabs, because its start time is kept on the server. **■ Stop** adds the time to that week. A timer left running more than 4 hours asks how long you actually practised; under a minute is not logged. **Adjust the hours** fixes the total by hand.
+- **Notes:** saved as you type.
+- **Demos and reference tracks:** drop an audio file on **Add demo** or **Add the reference track**, or click to choose one. Reference tracks show as a **REF** tab in the demo player; switching tabs keeps the playhead, so you can compare the same bar. **Rename or delete files** is under the player.
+
+The plan itself (week titles, goals, steps, where to look, month titles, guide, references, site name and introduction) is read-only on the site. It lives in `src/seed.js` and `src/guide.js`, and is written into the database on first run.
 
 ## The account
 
@@ -45,7 +54,7 @@ printf '%s\n' "$PASSWORD" | npm run set-password -- --name "Thomas Dargent"
 
 ### If the session ends while you are editing
 
-The edit pages keep a draft of any unsaved change on your device as you type. When you save, or come back to the tab, and the session has ended, a login dialog appears over the page. Log in and the waiting changes are saved straight away; nothing you typed is lost. If you close the dialog instead, the draft stays on the device and comes back the next time you open that page. Demo uploads are retried the same way.
+Notes keep a draft on your device as you type. If a save finds the session has ended, a login dialog appears over the page. Log in and the waiting change is saved straight away; nothing you typed is lost. If you close the dialog instead, the draft stays on the device and is saved the next time you open that page. Step ticks, timer and uploads ask you to log in the same way, then carry on.
 
 ## Deploy with Caddy
 
@@ -67,7 +76,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-The service listens on `127.0.0.1:3000` with `TRUST_PROXY=1`. Caddy obtains the certificate, forwards everything else to the app, and serves `/media/*` and `/static/*` straight from disk (with byte ranges, so audio can seek). Always run `set-password` as the service user with the same `DATA_DIR`, so it changes the same database.
+The service listens on `127.0.0.1:3000` with `TRUST_PROXY=1`. Caddy obtains the certificate, serves `/static/*` straight from disk, and forwards everything else to the app, audio included: the app checks the session before serving any file from `data/media/`, with byte ranges so audio can seek. Always run `set-password` as the service user with the same `DATA_DIR`, so it changes the same database.
 
 **Backups:** copy `data/`. For a consistent copy of the database while it is running: `sqlite3 data/score-and-drop.sqlite ".backup backup.sqlite"`.
 
@@ -86,8 +95,10 @@ The service listens on `127.0.0.1:3000` with `TRUST_PROXY=1`. Caddy obtains the 
 src/server.js      routes, API, file serving
 src/auth.js        scrypt, sessions, cookies, lockout
 src/db.js          schema; first run seeds the 24-week plan from src/seed.js
+src/seed.js        the plan: weeks, steps, months, references, site name
 src/views.js       server-rendered pages
-public/static/     app.css (design-system tokens), app.js (player, editor, re-login)
+src/guide.js       the guide's general chapters (routine, rules, warm-up, glossary…)
+public/static/     app.css (design-system tokens), app.js (player, autosave, uploads, timer, re-login)
 scripts/           set-password
 deploy/            Caddyfile, systemd unit
 test/              node --test
@@ -96,5 +107,5 @@ test/              node --test
 ## Notes
 
 - Fonts load from Google Fonts. To host them yourself, add the `.woff2` files to `public/static/`, swap the `<link>` in `src/views.js` for `@font-face` rules, and drop `fonts.googleapis.com` / `fonts.gstatic.com` from the CSP in `src/server.js`.
-- Reference tracks are links, not uploads: the site publishes your own audio only.
+- Reference tracks are uploads, like demos. They are other people's music, so keep the site private (it is by default) and don't share the account.
 - Uploads accept MP3, WAV, FLAC, OGG, M4A and AAC up to 200 MB. The browser reads the waveform when you upload; if it cannot decode the file, the player draws a flat line.

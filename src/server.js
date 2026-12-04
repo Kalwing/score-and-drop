@@ -38,13 +38,15 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
     week: (id) => db.prepare('SELECT * FROM weeks WHERE id = ?').get(id),
     steps: (id) => db.prepare('SELECT * FROM steps WHERE week_id = ? ORDER BY position').all(id),
     demos: (id) => db.prepare('SELECT * FROM demos WHERE week_id = ? ORDER BY created_at, id').all(id),
+    sessions: (id) => db.prepare('SELECT * FROM practice WHERE week_id = ? AND ended_at IS NOT NULL ORDER BY started_at DESC').all(id),
+    timer: () => db.prepare('SELECT p.week_id, p.started_at, w.title FROM practice p JOIN weeks w ON w.id = p.week_id WHERE p.ended_at IS NULL').get(),
     refs: () => db.prepare('SELECT * FROM refs ORDER BY position').all(),
   };
   const currentWeek = (weeks) => weeks.find((w) => w.status === 'progress') || weeks.find((w) => w.status !== 'done') || weeks[weeks.length - 1];
 
   // ---- helpers -------------------------------------------------------------------------
   function send(res, status, body, headers = {}) {
-    res.writeHead(status, { 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', ...headers });
+    res.writeHead(status, { 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'X-Robots-Tag': 'noindex, nofollow', ...headers });
     res.end(body);
   }
   const html = (res, body, status = 200, headers = {}) => send(res, status, body, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
@@ -80,52 +82,61 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
     if (!Number.isFinite(n) || n < min || n > max) throw new HttpError(400, 'A number is out of range.');
     return int ? Math.round(n) : n;
   };
-  const url = (v) => { const s = str(v, 2000).trim(); if (s && !/^https?:\/\//i.test(s)) throw new HttpError(400, 'Links must start with http:// or https://.'); return s; };
 
   // ---- pages ---------------------------------------------------------------------------
-  function pageData(req) { return { settings: q.settings(), authed: isAuthed(req) }; }
+  // The whole site is private: handle() lets these through without a session, and nothing else.
+  const PUBLIC = [/^\/login$/, /^\/api\/(login|logout|session)$/, /^\/static\//, /^\/robots\.txt$/];
+  const safeNext = (n) => (n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/login') ? n : '/');
+  function pageData() { return { settings: q.settings(), authed: true, timer: q.timer() }; }
+
+  /** Stops the running practice session, if any, and adds its time to its week. */
+  function stopTimer({ hours: override, discard = false } = {}) {
+    const run = db.prepare('SELECT * FROM practice WHERE ended_at IS NULL').get();
+    if (!run) return null;
+    const now = Date.now();
+    const hours = override != null ? override : Math.round(((now - run.started_at) / 3600000) * 100) / 100;
+    const keep = !discard && hours > 0; // a session under a minute is not worth a line in the log
+    db.transaction(() => {
+      if (!keep) db.prepare('DELETE FROM practice WHERE id = ?').run(run.id);
+      else {
+        db.prepare('UPDATE practice SET ended_at = ? WHERE id = ?').run(override != null ? run.started_at + Math.round(override * 3600000) : now, run.id);
+        db.prepare('UPDATE weeks SET hours = ROUND(COALESCE(hours, 0) + ?, 2), updated_at = ? WHERE id = ?').run(hours, now, run.week_id);
+      }
+    })();
+    return { week_id: run.week_id, added: keep ? hours : 0, discarded: discard, hours: q.week(run.week_id).hours };
+  }
 
   const routes = [
     ['GET', /^\/$/, (req, res) => {
-      const base = pageData(req); const weeks = q.weeks(); const current = currentWeek(weeks);
-      const allDemos = db.prepare('SELECT d.* FROM demos d JOIN weeks w ON w.id = d.week_id ORDER BY d.created_at, d.id').all();
+      const base = pageData(); const weeks = q.weeks(); const current = currentWeek(weeks);
+      const allDemos = db.prepare("SELECT d.* FROM demos d JOIN weeks w ON w.id = d.week_id WHERE d.kind = 'demo' ORDER BY d.created_at, d.id").all();
       const hours = db.prepare('SELECT COALESCE(SUM(hours), 0) h FROM weeks').get().h;
       html(res, views.homePage({ ...base, months: q.months(), weeks, current, steps: q.steps(current.id), demos: allDemos, refs: q.refs(), hours }));
     }],
     ['GET', /^\/weeks\/?$/, (req, res) => {
       const weeks = q.weeks();
-      html(res, views.journalPage({ ...pageData(req), months: q.months(), weeks, current: currentWeek(weeks) }));
+      html(res, views.journalPage({ ...pageData(), months: q.months(), weeks, current: currentWeek(weeks) }));
     }],
     ['GET', /^\/weeks\/([A-Za-z0-9]+)$/, (req, res, [id]) => {
       const week = q.week(id); if (!week) throw new HttpError(404);
       const weeks = q.weeks(); const i = weeks.findIndex((w) => w.id === id);
-      html(res, views.weekPage({ ...pageData(req), week, month: q.months().find((m) => m.n === week.month), prev: weeks[i - 1], next: weeks[i + 1],
-        steps: q.steps(id), demos: q.demos(id), monthWeeks: weeks.filter((w) => w.month === week.month) }));
+      html(res, views.weekPage({ ...pageData(), week, month: q.months().find((m) => m.n === week.month), prev: weeks[i - 1], next: weeks[i + 1],
+        steps: q.steps(id), demos: q.demos(id), sessions: q.sessions(id), monthWeeks: weeks.filter((w) => w.month === week.month) }));
     }],
     ['GET', /^\/demos\/?$/, (req, res) => {
-      const groups = q.weeks().map((week) => ({ week, demos: q.demos(week.id) })).filter((g) => g.demos.length).reverse();
-      html(res, views.demosPage({ ...pageData(req), groups }));
+      const groups = q.weeks().map((week) => ({ week, demos: q.demos(week.id).filter((d) => d.kind === 'demo') })).filter((g) => g.demos.length).reverse();
+      html(res, views.demosPage({ ...pageData(), groups }));
     }],
-    ['GET', /^\/references\/?$/, (req, res) => html(res, views.referencesPage({ ...pageData(req), refs: q.refs() }))],
+    ['GET', /^\/guide\/?$/, (req, res) => html(res, views.guidePage({ ...pageData(), months: q.months(), gear: q.refs().filter((r) => r.kind === 'Gear') }))],
+    ['GET', /^\/references\/?$/, (req, res) => html(res, views.referencesPage({ ...pageData(), refs: q.refs() }))],
     ['GET', /^\/login$/, (req, res) => {
-      const next = new URL(req.url, 'http://x').searchParams.get('next');
-      html(res, views.loginPage({ settings: q.settings(), next: next && next.startsWith('/') && !next.startsWith('//') ? next : '/edit' }));
+      const next = safeNext(new URL(req.url, 'http://x').searchParams.get('next'));
+      if (isAuthed(req)) return send(res, 303, '', { Location: next });
+      html(res, views.loginPage({ settings: q.settings(), next }));
     }],
-
-    // Editor pages: the login form stands in for them until you are logged in.
-    ['GET', /^\/edit(\/.*)?$/, (req, res, [rest = '']) => {
-      const settings = q.settings();
-      if (!isAuthed(req)) return html(res, views.loginPage({ settings, next: req.url }), 401);
-      let m;
-      if (rest === '' || rest === '/') return html(res, views.editIndexPage({ settings, months: q.months(), weeks: q.weeks() }));
-      if (rest === '/references') return html(res, views.editReferencesPage({ settings, refs: q.refs() }));
-      if (rest === '/settings') return html(res, views.editSettingsPage({ settings, months: q.months() }));
-      if ((m = rest.match(/^\/weeks\/([A-Za-z0-9]+)$/))) {
-        const week = q.week(m[1]); if (!week) throw new HttpError(404);
-        return html(res, views.editWeekPage({ settings, week, steps: q.steps(week.id), demos: q.demos(week.id) }));
-      }
-      throw new HttpError(404);
-    }],
+    // The old editor pages now live on the week pages themselves.
+    ['GET', /^\/edit(?:\/weeks\/([A-Za-z0-9]+))?(?:\/.*)?$/, (req, res, [id]) => send(res, 301, '', { Location: id ? `/weeks/${encodeURIComponent(id)}` : '/weeks' })],
+    ['GET', /^\/robots\.txt$/, (req, res) => send(res, 200, 'User-agent: *\nDisallow: /\n', { 'Content-Type': 'text/plain; charset=utf-8' })],
 
     // ---- auth API ------------------------------------------------------------------------
     ['POST', /^\/api\/login$/, async (req, res) => {
@@ -154,62 +165,54 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
     ['GET', /^\/api\/session$/, (req, res) => json(res, { authed: isAuthed(req) })],
 
     // ---- content API --------------------------------------------------------------------
-    ['PUT', /^\/api\/weeks\/([A-Za-z0-9]+)$/, async (req, res, [id]) => {
+    // The plan itself (titles, briefs, steps' wording, where to look) is fixed in src/seed.js.
+    // The site only logs the week: status, hours, notes, each step's state, demos and reference tracks.
+    ['PATCH', /^\/api\/weeks\/([A-Za-z0-9]+)$/, async (req, res, [id]) => {
       guardMutation(req);
       if (!q.week(id)) throw new HttpError(404);
       const b = await readJson(req);
-      const status = ['planned', 'progress', 'done'].includes(b.status) ? b.status : 'planned';
-      const title = str(b.title, 200).trim(); if (!title) throw new HttpError(400, 'A week needs a title.');
-      const searches = str(b.searches, 2000).split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 20);
-      const steps = Array.isArray(b.steps) ? b.steps.slice(0, 50) : [];
-      db.transaction(() => {
-        db.prepare(`UPDATE weeks SET title=?, brief=?, why=?, listen_for=?, watch_out=?, notes=?, status=?, hours=?, bpm=?, song_key=?, bars=?,
-          reference_title=?, reference_url=?, searches=?, updated_at=? WHERE id=?`).run(
-          title, str(b.brief), str(b.why), str(b.listen_for), str(b.watch_out), str(b.notes, 20000), status,
-          numOrNull(b.hours, { max: 500 }), numOrNull(b.bpm, { min: 20, max: 400, int: true }), str(b.song_key, 40),
-          numOrNull(b.bars, { max: 10000, int: true }), str(b.reference_title, 200), url(b.reference_url), JSON.stringify(searches), Date.now(), id);
-        db.prepare('DELETE FROM steps WHERE week_id = ?').run(id);
-        const ins = db.prepare('INSERT INTO steps (week_id, position, text, kind, state) VALUES (?, ?, ?, ?, ?)');
-        steps.map((s) => ({ text: str(s.text, 500).trim(), kind: s.kind === 'bonus' ? 'bonus' : 'core', state: ['done', 'later'].includes(s.state) ? s.state : 'todo' }))
-          .filter((s) => s.text).forEach((s, i) => ins.run(id, i + 1, s.text, s.kind, s.state));
-      })();
-      json(res, { ok: true });
+      const set = {};
+      if ('notes' in b) set.notes = str(b.notes, 20000);
+      if ('status' in b) set.status = ['planned', 'progress', 'done'].includes(b.status) ? b.status : 'planned';
+      if ('hours' in b) set.hours = numOrNull(b.hours, { max: 500 });
+      const keys = Object.keys(set);
+      if (keys.length) db.prepare(`UPDATE weeks SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...keys.map((k) => set[k]), Date.now(), id);
+      json(res, { ok: true, week: q.week(id) });
     }],
-    ['PUT', /^\/api\/references$/, async (req, res) => {
+    ['PUT', /^\/api\/steps\/(\d+)$/, async (req, res, [id]) => {
       guardMutation(req);
       const b = await readJson(req);
-      const rows = (Array.isArray(b.refs) ? b.refs : []).slice(0, 300)
-        .map((r) => ({ title: str(r.title, 200).trim(), url: url(r.url), kind: str(r.kind, 40).trim() || 'Reference', weeks: str(r.weeks, 80), cost: str(r.cost, 40), description: str(r.description, 500) }))
-        .filter((r) => r.title);
-      db.transaction(() => {
-        db.prepare('DELETE FROM refs').run();
-        const ins = db.prepare('INSERT INTO refs (position, title, url, kind, weeks, cost, description) VALUES (?, ?, ?, ?, ?, ?, ?)');
-        rows.forEach((r, i) => ins.run(i + 1, r.title, r.url, r.kind, r.weeks, r.cost, r.description));
-      })();
-      json(res, { ok: true });
+      const state = ['done', 'later'].includes(b.state) ? b.state : 'todo';
+      if (!db.prepare('UPDATE steps SET state = ? WHERE id = ?').run(state, Number(id)).changes) throw new HttpError(404);
+      json(res, { ok: true, state });
     }],
-    ['PUT', /^\/api\/settings$/, async (req, res) => {
+
+    // ---- practice timer --------------------------------------------------------------------
+    ['POST', /^\/api\/timer\/start$/, async (req, res) => {
       guardMutation(req);
       const b = await readJson(req);
-      const siteTitle = str(b.site_title, 100).trim(); if (!siteTitle) throw new HttpError(400, 'The site needs a name.');
-      db.transaction(() => {
-        const set = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-        set.run('site_title', siteTitle); set.run('tagline', str(b.tagline, 2000)); set.run('tempo', str(b.tempo, 10)); set.run('song_key', str(b.song_key, 40));
-        const upd = db.prepare('UPDATE months SET title = ?, goal = ? WHERE n = ?');
-        for (const m of Array.isArray(b.months) ? b.months : []) {
-          const t = str(m.title, 200).trim(); if (t) upd.run(t, str(m.goal, 1000), Number(m.n));
-        }
-      })();
-      json(res, { ok: true });
+      const week = q.week(str(b.week, 20)); if (!week) throw new HttpError(404, 'No such week.');
+      const stopped = stopTimer(); // one session at a time: starting another closes the first
+      db.prepare('INSERT INTO practice (week_id, started_at) VALUES (?, ?)').run(week.id, Date.now());
+      json(res, { ok: true, timer: q.timer(), stopped });
     }],
+    ['POST', /^\/api\/timer\/stop$/, async (req, res) => {
+      guardMutation(req);
+      const b = await readJson(req);
+      const stopped = stopTimer({ hours: 'hours' in b ? numOrNull(b.hours, { max: 24 }) : null, discard: b.discard === true });
+      json(res, { ok: true, stopped });
+    }],
+
+    // ---- audio: your demos, and the reference tracks you compare them with -----------------
     ['POST', /^\/api\/weeks\/([A-Za-z0-9]+)\/demos$/, async (req, res, [id]) => {
       guardMutation(req);
-      if (!q.week(id)) throw new HttpError(404);
+      const week = q.week(id); if (!week) throw new HttpError(404);
       const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
       const ext = AUDIO_TYPES[mime]; if (!ext) throw new HttpError(415, 'That is not an audio format this site accepts.');
       if (Number(req.headers['content-length'] || 0) > MAX_AUDIO) throw new HttpError(413, 'The file exceeds 200 MB.');
       const params = new URL(req.url, 'http://x').searchParams;
       let meta = {}; try { meta = JSON.parse(params.get('meta') || '{}'); } catch { /* defaults */ }
+      const kind = meta.kind === 'reference' ? 'reference' : 'demo';
       const file = `${crypto.randomBytes(12).toString('hex')}.${ext}`;
       const tmp = path.join(MEDIA_DIR, `.${file}.part`);
       let size = 0;
@@ -221,9 +224,12 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
         fs.renameSync(tmp, path.join(MEDIA_DIR, file));
       } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
       const peaks = Array.isArray(meta.peaks) ? meta.peaks.slice(0, 200).map((n) => Math.round(Math.max(0, Math.min(1, +n || 0)) * 1000) / 1000) : [];
-      const info = db.prepare('INSERT INTO demos (week_id, title, version, file, mime, duration, peaks, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(id, str(meta.title, 200).trim() || 'Untitled demo', str(meta.version, 20).trim() || 'v1', file, EXT_TYPES[ext],
-          numOrNull(meta.duration, { max: 36000 }), JSON.stringify(peaks), Date.now());
+      const count = db.prepare('SELECT COUNT(*) c FROM demos WHERE week_id = ? AND kind = ?').get(id, kind).c;
+      const label = /^\d+$/.test(week.id) ? `W${week.id}` : `Buffer ${week.id}`;
+      const title = str(meta.title, 200).trim() || (kind === 'demo' ? `${label} — ${week.title}` : 'Reference track');
+      const version = str(meta.version, 20).trim() || (kind === 'demo' ? `v${count + 1}` : 'ref');
+      const info = db.prepare('INSERT INTO demos (week_id, title, version, file, mime, duration, peaks, created_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, title, version, file, EXT_TYPES[ext], numOrNull(meta.duration, { max: 36000 }), JSON.stringify(peaks), Date.now(), kind);
       json(res, { ok: true, id: Number(info.lastInsertRowid) }, 201);
     }],
     ['PUT', /^\/api\/demos\/(\d+)$/, async (req, res, [id]) => {
@@ -243,7 +249,7 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
     }],
 
     // ---- files -----------------------------------------------------------------------------
-    ['GET', /^\/media\/([a-f0-9]{24}\.[a-z0-9]{2,4})$/, (req, res, [name]) => serveFile(req, res, path.join(MEDIA_DIR, name), 'public, max-age=31536000, immutable')],
+    ['GET', /^\/media\/([a-f0-9]{24}\.[a-z0-9]{2,4})$/, (req, res, [name]) => serveFile(req, res, path.join(MEDIA_DIR, name), 'private, max-age=31536000, immutable')],
     ['GET', /^\/static\/([A-Za-z0-9._-]+)$/, (req, res, [name]) => serveFile(req, res, path.join(STATIC_DIR, name), 'public, max-age=3600')],
   ];
 
@@ -271,6 +277,11 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
     const { pathname } = new URL(req.url, 'http://x');
     const method = req.method === 'HEAD' ? 'GET' : req.method;
     try {
+      if (!PUBLIC.some((re) => re.test(pathname)) && !isAuthed(req)) {
+        if (pathname.startsWith('/api/')) throw new HttpError(401, 'Your session has ended.');
+        if (method !== 'GET') throw new HttpError(401);
+        return html(res, views.loginPage({ settings: q.settings(), next: safeNext(req.url) }), 401);
+      }
       let pathMatched = false;
       for (const [m, re, fn] of routes) {
         const match = re.exec(pathname);
@@ -285,7 +296,7 @@ export function createApp({ db = openDb(), trustProxy = process.env.TRUST_PROXY 
       if (status === 500) console.error(err);
       if (res.headersSent) return res.destroy();
       if (pathname.startsWith('/api/')) return json(res, { error: err.message || 'Not found.' }, status);
-      if (status === 404) return html(res, views.notFoundPage({ settings: q.settings(), authed: isAuthed(req) }), 404);
+      if (status === 404) return html(res, views.notFoundPage(isAuthed(req) ? pageData() : { settings: q.settings(), authed: false }), 404);
       return html(res, `<!doctype html><title>${status}</title><p>Something went wrong (${status}).</p>`, status);
     }
   }

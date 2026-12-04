@@ -1,7 +1,8 @@
-# Score & Drop behind Caddy. Replace the domain; Caddy fetches the HTTPS certificate itself.
+# Score & Drop behind Caddy. deploy/install.sh puts the domain in place of __DOMAIN__ and saves
+# this as /etc/caddy/sites/score-and-drop.caddy; Caddy fetches the HTTPS certificate itself.
 # The Node app listens on 127.0.0.1:3000 and runs with TRUST_PROXY=1 (see score-and-drop.service).
 
-scoreanddrop.example.com {
+__DOMAIN__ {
 	encode zstd gzip
 
 	# Audio uploads can be large; the app itself caps them at 200 MB.
@@ -9,13 +10,8 @@ scoreanddrop.example.com {
 		max_size 210MB
 	}
 
-	# Media and static files straight from disk: Caddy handles byte ranges for seeking audio.
-	handle /media/* {
-		root * /srv/score-and-drop/data
-		header Cache-Control "public, max-age=31536000, immutable"
-		header X-Content-Type-Options nosniff
-		file_server
-	}
+	# The site is private, so audio (/media/*) goes through the app, which checks the session
+	# and serves byte ranges itself. Only the stylesheet, script and icon are served from disk.
 	handle /static/* {
 		root * /srv/score-and-drop/public
 		header Cache-Control "public, max-age=3600"
